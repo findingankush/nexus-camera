@@ -7,6 +7,11 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -27,13 +32,13 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.exifinterface.media.ExifInterface
 import androidx.core.content.ContextCompat
 import java.io.File
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
-    private lateinit var previewTint: View
     private lateinit var filterStatus: TextView
     private lateinit var captureButton: TextView
     private lateinit var filterButtons: List<TextView>
@@ -115,15 +120,12 @@ class MainActivity : ComponentActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
+        // COMPATIBLE mode uses a TextureView, allowing the hardware-accelerated
+        // layer ColorMatrix to grade the actual live preview frames.
+        previewView.setLayerType(View.LAYER_TYPE_HARDWARE, Paint().apply {
+            colorFilter = ColorMatrixColorFilter(presetColorMatrix(selectedFilter))
+        })
         cameraFrame.addView(previewView, FrameLayout.LayoutParams(-1, -1))
-        previewTint = View(this).apply {
-            isClickable = false
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x2200C8FF, 0x00000000, 0x1800C8FF)
-            )
-        }
-        cameraFrame.addView(previewTint, FrameLayout.LayoutParams(-1, -1))
 
         val liveTag = label("●  LIVE", 10f, Color.WHITE, true).apply {
             setPadding(dp(11), dp(7), dp(11), dp(7))
@@ -215,17 +217,41 @@ class MainActivity : ComponentActivity() {
 
     private fun chooseFilter(name: String) {
         selectedFilter = name
+        applyPreviewFilter()
         updateFilterUi()
-        val tint = when (name) {
-            "Warm" -> 0x18FF9B45
-            "Cool" -> 0x1C36BFFF
-            "Cinematic" -> 0x220A183A
-            else -> 0x1600C8FF
+    }
+
+    private fun applyPreviewFilter() {
+        // Reapply the same matrix used by applyPreset() to the live TextureView.
+        previewView.setLayerType(View.LAYER_TYPE_HARDWARE, Paint().apply {
+            colorFilter = ColorMatrixColorFilter(presetColorMatrix(selectedFilter))
+        })
+        previewView.invalidate()
+    }
+
+    private fun presetColorMatrix(selected: String): ColorMatrix {
+        val (contrast, saturation, warmth, brightness) = when (selected) {
+            "Warm" -> floatArrayOf(1.08f, 1.10f, 1.07f, 1.015f)
+            "Cool" -> floatArrayOf(1.10f, 1.08f, 0.95f, 1.01f)
+            "Cinematic" -> floatArrayOf(1.16f, 0.92f, 0.98f, 0.99f)
+            else -> floatArrayOf(1.13f, 1.16f, 1.035f, 1.02f)
         }
-        previewTint.background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(tint.toInt(), 0x00000000, tint.toInt())
-        )
+        val saturationMatrix = ColorMatrix().apply { setSaturation(saturation) }
+        val contrastMatrix = ColorMatrix(floatArrayOf(
+            contrast, 0f, 0f, 0f, 128f * (1f - contrast),
+            0f, contrast, 0f, 0f, 128f * (1f - contrast),
+            0f, 0f, contrast, 0f, 128f * (1f - contrast),
+            0f, 0f, 0f, 1f, 0f
+        ))
+        val toneMatrix = ColorMatrix(floatArrayOf(
+            brightness * warmth, 0f, 0f, 0f, 0f,
+            0f, brightness, 0f, 0f, 0f,
+            0f, 0f, brightness / warmth, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        ))
+        saturationMatrix.postConcat(contrastMatrix)
+        saturationMatrix.postConcat(toneMatrix)
+        return saturationMatrix
     }
 
     private fun updateFilterUi() {
@@ -239,7 +265,7 @@ class MainActivity : ComponentActivity() {
             button.setTextColor(if (active) Color.WHITE else Color.rgb(174, 197, 210))
             button.setTypeface(button.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
-        filterStatus.text = "${selectedFilter.uppercase()} LOOK  •  APPLIED TO SAVED PHOTO"
+        filterStatus.text = "${selectedFilter.uppercase()} LOOK  •  LIVE + PHOTO"
     }
 
     private fun startCamera() {
@@ -274,38 +300,65 @@ class MainActivity : ComponentActivity() {
         capture.takePicture(options, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                    val filterAtCapture = selectedFilter
                     Thread {
+                        var sourceBitmap: Bitmap? = null
+                        var processedBitmap: Bitmap? = null
+                        var outputUri: Uri? = null
                         try {
-                            val bitmap = BitmapFactory.decodeFile(temp.absolutePath)
+                            sourceBitmap = BitmapFactory.decodeFile(temp.absolutePath)
                                 ?: throw IllegalStateException("Image could not be decoded")
-                            val processed = applyPreset(bitmap, selectedFilter)
+                            val exif = ExifInterface(temp.absolutePath)
+                            val orientation = exif.getAttributeInt(
+                                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+                            )
+                            val rotation = when (orientation) {
+                                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                                else -> 0f
+                            }
+                            val oriented = if (rotation != 0f) {
+                                val matrix = Matrix().apply { postRotate(rotation) }
+                                Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width,
+                                    sourceBitmap.height, matrix, true).also {
+                                    if (it !== sourceBitmap) { sourceBitmap.recycle(); sourceBitmap = it }
+                                }
+                            } else sourceBitmap!!
+                            processedBitmap = applyPreset(oriented, filterAtCapture)
                             val values = ContentValues().apply {
                                 put(MediaStore.Images.Media.DISPLAY_NAME, "Nexus_${System.currentTimeMillis()}.jpg")
                                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/NexusCamera")
+                                put(MediaStore.Images.Media.IS_PENDING, 1)
                             }
-                            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                            outputUri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                                 ?: throw IllegalStateException("Could not create photo")
-                            contentResolver.openOutputStream(uri)?.use {
-                                if (!processed.compress(Bitmap.CompressFormat.JPEG, 98, it))
+                            contentResolver.openOutputStream(outputUri!!)?.use {
+                                if (!processedBitmap!!.compress(Bitmap.CompressFormat.JPEG, 98, it))
                                     throw IllegalStateException("JPEG encoding failed")
                             } ?: throw IllegalStateException("Could not write photo")
-                            processed.recycle()
-                            bitmap.recycle()
-                            temp.delete()
-                            lastPhoto = uri
+                            val publish = ContentValues().apply {
+                                put(MediaStore.Images.Media.IS_PENDING, 0)
+                            }
+                            contentResolver.update(outputUri!!, publish, null, null)
+                            lastPhoto = outputUri
                             runOnUiThread {
                                 busy = false
                                 captureButton.alpha = 1f
                                 toast("Photo saved • Pictures/NexusCamera")
                             }
                         } catch (e: Exception) {
-                            temp.delete()
+                            outputUri?.let { contentResolver.delete(it, null, null) }
                             runOnUiThread {
                                 busy = false
                                 captureButton.alpha = 1f
                                 toast("Could not save photo: ${e.localizedMessage}")
                             }
+                        } finally {
+                            processedBitmap?.recycle()
+                            sourceBitmap?.recycle()
+                            temp.delete()
                         }
                     }.start()
                 }
@@ -319,30 +372,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyPreset(source: Bitmap, selected: String): Bitmap {
-        val w = source.width
-        val h = source.height
-        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(w * h)
-        source.getPixels(pixels, 0, w, 0, 0, w, h)
-        val (contrast, saturation, warmth, brightness) = when (selected) {
-            "Warm" -> floatArrayOf(1.08f, 1.10f, 1.07f, 1.015f)
-            "Cool" -> floatArrayOf(1.10f, 1.08f, 0.95f, 1.01f)
-            "Cinematic" -> floatArrayOf(1.16f, 0.92f, 0.98f, 0.99f)
-            else -> floatArrayOf(1.13f, 1.16f, 1.035f, 1.02f)
+        // Canvas applies the exact same Android ColorMatrix used by the live preview.
+        val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(presetColorMatrix(selected))
         }
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r0 = Color.red(c).toFloat()
-            val g0 = Color.green(c).toFloat()
-            val b0 = Color.blue(c).toFloat()
-            val gray = 0.299f * r0 + 0.587f * g0 + 0.114f * b0
-            val r = ((gray + (r0 - gray) * saturation - 128f) * contrast + 128f) * brightness * warmth
-            val g = ((gray + (g0 - gray) * saturation - 128f) * contrast + 128f) * brightness
-            val b = ((gray + (b0 - gray) * saturation - 128f) * contrast + 128f) * brightness / warmth
-            pixels[i] = Color.argb(Color.alpha(c), r.roundToInt().coerceIn(0, 255),
-                g.roundToInt().coerceIn(0, 255), b.roundToInt().coerceIn(0, 255))
-        }
-        output.setPixels(pixels, 0, w, 0, 0, w, h)
+        Canvas(output).drawBitmap(source, 0f, 0f, paint)
         return output
     }
 
